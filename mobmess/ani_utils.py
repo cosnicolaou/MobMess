@@ -698,17 +698,91 @@ def _format_duration(seconds):
     else:
         return f"{secs}s"
 
-def _get_proc_info(pid):
-    try:
-        out = subprocess.check_output(['ps', '-p', str(pid), '-o', '%cpu,rss'], text=True).strip().splitlines()
-        if len(out) > 1:
-            parts = out[1].split()
-            cpu, rss = parts[0], int(parts[1])
-            rss_str = f"{rss // 1024} MB" if rss >= 1024 else f"{rss} KB"
-            return f"CPU: {cpu}% | RSS: {rss_str}"
-    except Exception:
-        pass
-    return ""
+class _ProcessMetricsSampler:
+    """Samples CPU and RSS metrics across process threads and children (Linux /proc or macOS ps)."""
+    def __init__(self, pid):
+        self.pid = pid
+        self.has_proc = os.path.exists(f"/proc/{pid}")
+        self.clk_tck = 100
+        if self.has_proc and hasattr(os, 'sysconf_names') and 'SC_CLK_TCK' in os.sysconf_names:
+            try:
+                self.clk_tck = os.sysconf(os.sysconf_names['SC_CLK_TCK'])
+            except Exception:
+                self.clk_tck = 100
+        self.last_time = time.time()
+        self.last_ticks, self.last_rss_kb, self.last_threads = self._read_linux_stats() if self.has_proc else (0, 0, 1)
+
+    def _read_linux_stats(self):
+        total_ticks = 0
+        rss_kb = 0
+        threads_count = 1
+
+        pids = [self.pid]
+        # Include child PIDs if any
+        children_file = f"/proc/{self.pid}/task/{self.pid}/children"
+        if os.path.exists(children_file):
+            try:
+                with open(children_file, "r") as f:
+                    pids.extend([int(p) for p in f.read().split() if p.isdigit()])
+            except Exception:
+                pass
+
+        for p in pids:
+            status_path = f"/proc/{p}/status"
+            if os.path.exists(status_path):
+                try:
+                    with open(status_path, "r") as f:
+                        for line in f:
+                            if line.startswith("VmRSS:"):
+                                rss_kb += int(line.split()[1])
+                            elif line.startswith("Threads:"):
+                                threads_count = max(threads_count, int(line.split()[1]))
+                except Exception:
+                    pass
+
+            task_dir = f"/proc/{p}/task"
+            if os.path.isdir(task_dir):
+                try:
+                    for tid in os.listdir(task_dir):
+                        stat_file = os.path.join(task_dir, tid, "stat")
+                        if os.path.exists(stat_file):
+                            with open(stat_file, "r") as f:
+                                fields = f.read().split()
+                                if len(fields) > 14:
+                                    total_ticks += int(fields[13]) + int(fields[14])
+                except Exception:
+                    pass
+
+        return total_ticks, rss_kb, threads_count
+
+    def sample(self):
+        now = time.time()
+        dt = max(now - self.last_time, 0.001)
+
+        if self.has_proc:
+            curr_ticks, rss_kb, threads = self._read_linux_stats()
+            delta_ticks = max(0, curr_ticks - self.last_ticks)
+            cpu_percent = (delta_ticks / self.clk_tck) / dt * 100.0
+            self.last_ticks = curr_ticks
+            self.last_time = now
+            rss_str = f"{rss_kb / 1024:.1f} MB" if rss_kb >= 1024 else f"{rss_kb} KB"
+            if rss_kb >= 1024 * 1024:
+                rss_str = f"{rss_kb / (1024 * 1024):.2f} GB"
+            return f"CPU: {cpu_percent:.1f}% ({threads} threads) | RSS: {rss_str}"
+        else:
+            # Fallback for macOS / BSD
+            try:
+                out = subprocess.check_output(['ps', '-p', str(self.pid), '-o', '%cpu,rss'], text=True).strip().splitlines()
+                if len(out) > 1:
+                    parts = out[1].split()
+                    cpu, rss = float(parts[0]), int(parts[1])
+                    rss_str = f"{rss / 1024:.1f} MB" if rss >= 1024 else f"{rss} KB"
+                    if rss >= 1024 * 1024:
+                        rss_str = f"{rss / (1024 * 1024):.2f} GB"
+                    return f"CPU: {cpu:.1f}% | RSS: {rss_str}"
+            except Exception:
+                pass
+            return ""
 
 def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_interval=60):
     """
@@ -726,20 +800,20 @@ def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_in
     if threads is None:
         threads = utils.get_max_threads()
 
-    extra_args = []
+    cmd = ["nucmer", "--maxmatch", f"--minmatch={minmatch}"]
     if batch:
-        extra_args.append(f"--batch={batch}")
+        cmd.append(f"--batch={batch}")
+    cmd.extend(["-p", str(output), "-t", str(threads), str(fasta), str(fasta)])
 
-    extra_str = (" " + " ".join(extra_args)) if extra_args else ""
-    cmd = f"nucmer --maxmatch --minmatch={minmatch}{extra_str} -p {output} -t {threads} {fasta} {fasta}"
-
-    utils.tprint(f"Running command: {cmd}")
+    utils.tprint(f"Running command: {' '.join(cmd)}")
     delta_file = f"{output}.delta"
     done_file = f"{output}.done"
 
     t0 = time.time()
-    proc = subprocess.Popen(cmd, shell=True)
+    # Run with shell=False so proc.pid is the actual nucmer binary, not /bin/sh
+    proc = subprocess.Popen(cmd)
 
+    sampler = _ProcessMetricsSampler(proc.pid)
     stop_event = threading.Event()
 
     def _monitor():
@@ -749,7 +823,7 @@ def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_in
             elapsed = time.time() - t0
             size = os.path.getsize(delta_file) if os.path.exists(delta_file) else 0
             size_str = _format_size(size)
-            proc_info = _get_proc_info(proc.pid)
+            proc_info = sampler.sample()
             info_suffix = f" | {proc_info}" if proc_info else ""
             utils.tprint(f"[nucmer progress] Elapsed: {_format_duration(elapsed)} | Delta: {size_str}{info_suffix}")
 
@@ -761,7 +835,7 @@ def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_in
     monitor_thread.join(timeout=2.0)
 
     if proc.returncode != 0:
-        raise RuntimeError(f"nucmer failed with exit code {proc.returncode}: {cmd}")
+        raise RuntimeError(f"nucmer failed with exit code {proc.returncode}: {' '.join(cmd)}")
 
     elapsed = time.time() - t0
     final_size = os.path.getsize(delta_file) if os.path.exists(delta_file) else 0
