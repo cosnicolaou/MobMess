@@ -784,7 +784,7 @@ class _ProcessMetricsSampler:
                 pass
             return ""
 
-def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_interval=60):
+def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_interval=60, progress=False):
     """
     Run nucmer, use `maxmatch` which allows for mapping of non-unique "anchors"
     NOTE: the uniqueness of an anchor seems to be based on its presence across all sequences in a mult-sequence fasta file.
@@ -803,6 +803,8 @@ def run_nucmer(fasta, output, threads=None, batch=None, minmatch=16, progress_in
     cmd = ["nucmer", "--maxmatch", f"--minmatch={minmatch}"]
     if batch:
         cmd.append(f"--batch={batch}")
+    if progress:
+        cmd.append("--progress")
     cmd.extend(["-p", str(output), "-t", str(threads), str(fasta), str(fasta)])
 
     utils.tprint(f"Running command: {' '.join(cmd)}")

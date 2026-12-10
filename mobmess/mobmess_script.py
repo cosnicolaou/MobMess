@@ -43,6 +43,7 @@ def infer_systems(args):
                     threads=threads,
                     batch=args.batch,
                     minmatch=args.minmatch,
+                    progress=args.nucmer_progress,
                 )
 
             # 2. Delta filter or reuse existing filtered delta/blocks
@@ -215,6 +216,9 @@ def get_parser():
     optional.add_argument(
         '--minmatch', dest='minmatch', type=int, default=16,
         help="""Minimum length of a single exact match in nucmer. Default: 16""")
+    optional.add_argument(
+        '--nucmer-progress', dest='nucmer_progress', action='store_true', default=False,
+        help="""Pass --progress to nucmer for periodic progress updates to stderr.""")
 
 
     ###### Visualize the alignment of multiple plasmids or sequences ########
