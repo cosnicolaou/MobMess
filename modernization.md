@@ -6,29 +6,15 @@ This document summarizes the changes made to modernize **MobMess** and its compa
 
 ## 1. Environment Setup
 
-A dedicated Conda environment named `mobmess-py313` was configured and verified on macOS (Apple Silicon):
+Reproducible Conda environment definitions are provided for MobMess, PlasX, and MUMmer4:
+
+* **Forked MUMmer4 pipeline (`mobmess-nucmer-pipeline`)** via [`environment-nucmer-pipeline.yml`](environment-nucmer-pipeline.yml) and [`create-mobmess-nucmer-env.sh`](create-mobmess-nucmer-env.sh), which checks out `scaled-perf-improvements-with-progress-tracker` in `../mummer`, builds `nucmer`/`delta-filter`, installs editable `../PlasX` and `.` (MobMess), and wires `exec` wrappers for the local `../mummer` binaries into the environment's `bin/`.
+* **Sequence deduplication (`seqkit`)** via [`environment-seqkit.yaml`](environment-seqkit.yaml) (for optional `-d`/`--dedup` exact-sequence deduplication in [`run-mobmess-original.sh`](run-mobmess-original.sh)).
 
 ```bash
-conda create -y -n mobmess-py313 -c conda-forge -c bioconda \
-    python=3.13 numpy pandas scipy scikit-learn python-igraph numba python-blosc mummer4 pytest \
-    matplotlib seaborn jinja2 pypdf
-conda activate mobmess-py313
-pip install -e ../PlasX
-pip install -e .
+# Build ../mummer (scaled-perf-improvements-with-progress-tracker) and create mobmess-nucmer-pipeline
+./create-mobmess-nucmer-env.sh
 ```
-
-### Installed Package Versions
-* **Python**: 3.13.16
-* **NumPy**: 2.5.4
-* **Pandas**: 3.0.6
-* **SciPy**: 1.18.1
-* **Numba**: 0.68.0
-* **igraph**: 1.0.0
-* **python-blosc**: 1.11.4
-* **MUMmer4**: 4.0.1
-* **Matplotlib**: 3.10.9
-* **Seaborn**: 0.13.2
-* **pypdf**: 6.21.4
 
 ---
 
@@ -90,12 +76,23 @@ pip install -e .
 * **Git Configuration**: Added `.gitignore` to both repositories to prevent caching/build artifacts from being tracked.
 * **Automated Tests**: Added `test/test_mobmess.py` providing unit and end-to-end regression tests.
 
-### F. MUMmer4 Alignment Optimization & Suffix Array Caching
-* **`--save-sa` & `--load-sa`**:
-  * Because `libdivsufsort` suffix array construction is single-threaded in MUMmer4, indexing large databases (e.g. 7.8 GB of plasmids) takes ~30–45 minutes of single-core compute before multi-threading begins.
-  * Added `--save-sa <prefix>` and `--load-sa <prefix>` to `mobmess systems` and `ani_utils.run_nucmer()`, leveraging MUMmer4's native `--save` and `--load` capabilities to persist the 5 index files (`.sa`, `.isa`, `.aux`, `.lcp`, `.kmer`) and load them directly on subsequent runs.
-* **`--minmatch` Configuration**:
-  * Exposed `--minmatch` (default `16`) on `mobmess systems` to allow tuning anchor match sensitivity and mitigating seed explosion on repetitive or large-scale metagenomic datasets.
+### F. Forked MUMmer4 (`nucmer`) Scaling, SIMD Optimization & Progress Monitoring
+* **Forked MUMmer4 (`../mummer`, branch `scaled-perf-improvements-with-progress-tracker`)**:
+  * MobMess uses the modernized `nucmer` fork in `../mummer` (described in detail in [`../mummer/modernization-and-scaling.md`](../mummer/modernization-and-scaling.md)), which combines three feature branches on top of MUMmer 4.0.1:
+    * `improved-scaling`: 64-bit `KMR`/`mgaps` expansion (`int64_t` / 62-bit `cluster_id`), fast line-buffered reference FASTA reader, and sequence-level query sharding (`--shard-id`, `--num-shards`).
+    * `perf/sw-align`: `sw_align` Smith-Waterman redesign (3 rolling L1-resident SoA score buffers, 1-byte packed traceback pool, branchless `NUCLEOTIDE` scoring) with ARM64 NEON and runtime-dispatched x86_64 AVX-512 / AVX2 / SSE4.1 SIMD vectorization.
+    * `progress-tracker`: `--progress` flag reporting `Batch X/Y` and adaptive base-rate ETA.
+* **`--batch`, `--minmatch` & `--nucmer-progress` in `mobmess systems`**:
+  * Added `--batch <bases>` (e.g. `--batch 1000000000` for 1 GB reference chunks) to avoid single-threaded `compactsufsort` $O(N^2)$ stalls on large plasmid FASTA files.
+  * Exposed `--minmatch` (default `16`) and `--nucmer-progress` (forwarding `--progress` to `nucmer`).
+* **Live Process Monitoring & Intermediate Reuse**:
+  * `ani_utils.run_nucmer()` monitors the `nucmer` PID directly via `/proc` (CPU %, RSS, elapsed time, and `.delta` file size).
+  * Added intermediate checkpoint reuse for `mummer_align.done` / `mummer_align.delta`, `mummer_align.qr_filter`, `mummer_align.qr_filter.pkl.blp`, and `mummer_align.delta.qr_filter.summary.pkl.blp`.
+
+### G. Pipeline Wrapper, Exact Deduplication & Inspection Tooling
+* **[`run-mobmess-original.sh`](run-mobmess-original.sh)**: Parameterized MUMmer4 `mobmess systems` wrapper accepting `<fasta> <circular> <out_dir>`, `-b`/`--batch`, `--progress`/`--nucmer-progress`, and `-d`/`--dedup`, with `./logs/` output capture and `./run-log.txt` tracking.
+* **Exact-Sequence Deduplication ([`map_dedup_clusters.py`](map_dedup_clusters.py))**: Collapses 100% identical sequences via `seqkit rmdup -s` before `nucmer` alignment and expands representative `_contigs.txt`, `_clusters.txt`, and `_systems.txt` back to all original contigs.
+* **Inspection & Comparison Scripts**: [`compare_graphml.py`](compare_graphml.py), [`compare_ani_entries.py`](compare_ani_entries.py), [`compare_mobmess_runs.py`](compare_mobmess_runs.py), [`inspect_cluster_sizes.py`](inspect_cluster_sizes.py), and [`debug.sh`](debug.sh).
 
 ---
 
@@ -103,23 +100,26 @@ pip install -e .
 
 ### Pytest Test Suite
 ```bash
-$ conda run -n mobmess-py313 pytest test/test_mobmess.py -v
+$ conda run -n mobmess-nucmer-pipeline pytest test/test_mobmess.py -v
 ============================= test session starts ==============================
-platform darwin -- Python 3.13.16, pytest-9.1.1, pluggy-1.7.0
-rootdir: /Users/cnicolaou/LocalOnly/dev/github.com/cosnicolaou/MobMess
+platform linux -- Python 3.13.18, pytest-9.2.0, pluggy-1.7.0 -- /home/cnicolaou/miniforge3/envs/mobmess-nucmer-pipeline/bin/python3.13
+cachedir: .pytest_cache
+rootdir: /mnt/ext/github.com/cosnicolaou/MobMess
 configfile: pyproject.toml
-collected 8 items
+collecting ... collected 10 items
 
-test/test_mobmess.py::test_imports PASSED                                [ 12%]
-test/test_mobmess.py::test_sp_utils PASSED                               [ 25%]
-test/test_mobmess.py::test_graph_utils PASSED                            [ 37%]
-test/test_mobmess.py::test_pd_sparse_pivot PASSED                        [ 50%]
-test/test_mobmess.py::test_nb_utils PASSED                               [ 62%]
-test/test_mobmess.py::test_cli_help PASSED                               [ 75%]
-test/test_mobmess.py::test_infer_systems_from_precomputed_ani PASSED     [ 87%]
-test/test_mobmess.py::test_visualize PASSED                              [100%]
+test/test_mobmess.py::test_imports PASSED                                [ 10%]
+test/test_mobmess.py::test_sp_utils PASSED                               [ 20%]
+test/test_mobmess.py::test_graph_utils PASSED                            [ 30%]
+test/test_mobmess.py::test_pd_sparse_pivot PASSED                        [ 40%]
+test/test_mobmess.py::test_nb_utils PASSED                               [ 50%]
+test/test_mobmess.py::test_cli_help PASSED                               [ 60%]
+test/test_mobmess.py::test_infer_systems_from_precomputed_ani PASSED     [ 70%]
+test/test_mobmess.py::test_visualize PASSED                              [ 80%]
+test/test_mobmess.py::test_systems_batch PASSED                          [ 90%]
+test/test_mobmess.py::test_systems_checkpoint_reuse PASSED               [100%]
 
-============================== 8 passed in 2.02s ===============================
+======================== 10 passed in 94.57s (0:01:34) =========================
 ```
 
 ### CLI Verification

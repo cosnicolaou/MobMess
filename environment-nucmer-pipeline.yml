@@ -1,0 +1,30 @@
+name: mobmess-nucmer-pipeline
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.13
+  # Core MobMess dependencies
+  - numpy
+  - pandas
+  - scipy
+  - scikit-learn
+  - python-igraph
+  - numba
+  - python-blosc
+  # Visualization and testing
+  - matplotlib
+  - seaborn
+  - jinja2
+  - pypdf
+  - pytest
+  # Alignment, dereplication and screening binaries (nucmer comes from ../mummer)
+  - minimap2
+  - mash
+  - sourmash
+  - sourmash_plugin_branchwater
+  - screed
+  - pip
+  - pip:
+    - -e ../PlasX
+    - -e .
